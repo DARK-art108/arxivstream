@@ -1,0 +1,11 @@
+serviceMonitor:
+  enabled: true
+  labels: {release: kube-prometheus-stack}
+resources:
+  requests: {cpu: 100m, memory: 200Mi}
+  limits: {cpu: 500m, memory: 512Mi}
+tolerations:
+  - {operator: Exists}
+securityContext:
+  privileged: true
+  runAsUser: 0

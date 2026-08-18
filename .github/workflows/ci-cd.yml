@@ -1,0 +1,105 @@
+name: CI and deploy
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: {enable-cache: true}
+      - run: uv sync --locked --group dev --group test
+      - name: Lock, format, lint, and types
+        run: |
+          uv lock --check
+          uv run ruff format --check .
+          uv run ruff check .
+          uv run mypy src tests scripts
+      - name: Unit, contract, and offline golden tests
+        run: uv run pytest -m "not integration and not e2e and not load and not live" --cov
+
+  integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --group dev --group test
+      - run: ARXIVSTREAM_RUN_INTEGRATION=1 uv run pytest tests/integration
+
+  container-kubernetes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate Compose
+        run: cp .env.example .env && docker compose config --quiet
+      - name: Build production image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: arxivstream:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Probe built image
+        run: docker run --rm --entrypoint python arxivstream:test -c "from arxivstream.main import app; assert app.title == 'arxivstream'"
+      - name: Validate Kubernetes YAML
+        run: |
+          curl -fsSLo kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
+          echo "f000c955b364bda4cc94587a7e66f00dc12a61dccbf3ad7f33e9f774f9ef272c  kubeconform.tar.gz" | sha256sum -c -
+          tar -xzf kubeconform.tar.gz kubeconform
+          ./kubeconform -strict -summary -ignore-missing-schemas deployment/kubernetes
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [quality, integration, container-kubernetes]
+    runs-on: ubuntu-24.04
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push immutable image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: true
+          sbom: true
+          tags: ${{ vars.ECR_REGISTRY }}/arxivstream:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Deploy image
+        run: |
+          aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER }}" --region "${{ vars.AWS_REGION }}"
+          previous_image="$(kubectl -n arxivstream get deployment/api -o jsonpath='{.spec.template.spec.containers[0].image}')"
+          kubectl -n arxivstream set image deployment/api api="${{ vars.ECR_REGISTRY }}/arxivstream:${{ github.sha }}"
+          kubectl -n arxivstream set image deployment/prefect-worker worker="${{ vars.ECR_REGISTRY }}/arxivstream:${{ github.sha }}"
+          kubectl -n arxivstream delete job arxivstream-migrate --ignore-not-found
+          kubectl -n arxivstream create job arxivstream-migrate \
+            --image="${{ vars.ECR_REGISTRY }}/arxivstream:${{ github.sha }}" -- python scripts/migrate.py
+          kubectl -n arxivstream wait --for=condition=complete job/arxivstream-migrate --timeout=10m
+          if ! kubectl -n arxivstream rollout status deployment/api --timeout=10m ||
+             ! kubectl -n arxivstream rollout status deployment/prefect-worker --timeout=10m; then
+            kubectl -n arxivstream set image deployment/api api="$previous_image"
+            kubectl -n arxivstream rollout status deployment/api --timeout=10m
+            exit 1
+          fi
+          kubectl -n arxivstream port-forward service/api 18000:80 >/tmp/port-forward.log 2>&1 &
+          port_forward_pid=$!
+          trap 'kill "$port_forward_pid"' EXIT
+          for attempt in {1..30}; do curl -fsS http://127.0.0.1:18000/api/v1/health && break; sleep 2; done
+          curl -fsS http://127.0.0.1:18000/api/v1/health

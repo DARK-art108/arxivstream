@@ -1,0 +1,61 @@
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: arxivstream-prod
+  region: us-east-1
+  version: "1.32"
+iam:
+  withOIDC: true
+  podIdentityAssociations:
+    - namespace: kube-system
+      serviceAccountName: ebs-csi-controller-sa
+      roleName: arxivstream-ebs-csi
+      permissionPolicyARNs:
+        - arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+    - namespace: arxivstream
+      serviceAccountName: arxivstream
+      roleName: arxivstream-workload
+      permissionPolicyARNs:
+        - arn:aws:iam::ACCOUNT_ID:policy/arxivstream-workload
+addons:
+  - name: vpc-cni
+    version: latest
+  - name: coredns
+    version: latest
+  - name: kube-proxy
+    version: latest
+  - name: aws-ebs-csi-driver
+    version: latest
+managedNodeGroups:
+  - name: system
+    instanceTypes: [m7i.large]
+    minSize: 2
+    desiredCapacity: 2
+    maxSize: 4
+    privateNetworking: true
+    labels: {workload: system}
+  - name: compute
+    instanceTypes: [m7i.xlarge, m7a.xlarge]
+    minSize: 3
+    desiredCapacity: 3
+    maxSize: 20
+    privateNetworking: true
+    spot: true
+    labels: {workload: compute}
+    tags:
+      k8s.io/cluster-autoscaler/enabled: "true"
+      k8s.io/cluster-autoscaler/arxivstream-prod: owned
+  - name: stateful
+    instanceTypes: [r7i.xlarge]
+    minSize: 3
+    desiredCapacity: 3
+    maxSize: 6
+    privateNetworking: true
+    availabilityZones: [us-east-1a, us-east-1b, us-east-1c]
+    labels: {workload: stateful}
+    taints:
+      - {key: workload, value: stateful, effect: NoSchedule}
+---
+# Pod Identity is preferred. For IRSA fallback, create the IAM role with a trust
+# relationship to this cluster's OIDC provider and annotate the ServiceAccount
+# with eks.amazonaws.com/role-arn. Never place AWS keys in Kubernetes Secrets.

@@ -1,0 +1,87 @@
+apiVersion: external-secrets.io/v1beta1
+kind: ClusterSecretStore
+metadata: {name: aws-secrets-manager}
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: REGION
+      auth:
+        jwt:
+          serviceAccountRef: {name: arxivstream, namespace: arxivstream}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: redis, namespace: arxivstream}
+spec:
+  serviceName: redis
+  replicas: 1
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      nodeSelector: {workload: stateful}
+      tolerations: [{key: workload, operator: Equal, value: stateful, effect: NoSchedule}]
+      securityContext: {runAsNonRoot: true, runAsUser: 999, fsGroup: 999}
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          args: [redis-server, --appendonly, "yes"]
+          ports: [{name: redis, containerPort: 6379}]
+          startupProbe: {exec: {command: [redis-cli, ping]}, failureThreshold: 30, periodSeconds: 2}
+          readinessProbe: {exec: {command: [redis-cli, ping]}}
+          livenessProbe: {exec: {command: [redis-cli, ping]}}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 1Gi}}
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], storageClassName: gp3, resources: {requests: {storage: 20Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: arxivstream}
+spec: {selector: {app: redis}, ports: [{name: redis, port: 6379}]}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+  namespace: arxivstream
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-production
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: [api.example.com], secretName: arxivstream-api-tls}]
+  rules:
+    - host: api.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: api, port: {name: http}}}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata: {name: api, namespace: arxivstream, labels: {release: kube-prometheus-stack}}
+spec:
+  selector: {matchLabels: {app: api}}
+  endpoints: [{port: http, path: /metrics, interval: 30s}]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata: {name: arxivstream, namespace: arxivstream, labels: {release: kube-prometheus-stack}}
+spec:
+  groups:
+    - name: arxivstream
+      rules:
+        - alert: ArxivStreamApiUnavailable
+          expr: sum(up{namespace="arxivstream",service="api"}) < 1
+          for: 5m
+          labels: {severity: critical}
+          annotations: {summary: "arxivstream API has no healthy targets"}
+        - alert: ArxivStreamHighErrorRate
+          expr: sum(rate(http_requests_total{namespace="arxivstream",status=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total{namespace="arxivstream"}[5m])), 1) > 0.05
+          for: 10m
+          labels: {severity: warning}
+          annotations: {summary: "arxivstream API 5xx rate exceeds 5%"}

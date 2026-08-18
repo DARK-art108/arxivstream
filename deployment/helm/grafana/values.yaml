@@ -1,0 +1,17 @@
+replicas: 2
+admin:
+  existingSecret: grafana-admin
+  userKey: username
+  passwordKey: password
+persistence:
+  enabled: true
+  storageClassName: gp3
+  size: 20Gi
+resources:
+  requests: {cpu: 250m, memory: 512Mi}
+  limits: {cpu: "1", memory: 1Gi}
+readinessProbe: {httpGet: {path: /api/health, port: 3000}}
+livenessProbe: {httpGet: {path: /api/health, port: 3000}}
+podDisruptionBudget: {minAvailable: 1}
+ingress:
+  enabled: false

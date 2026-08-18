@@ -1,0 +1,30 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prefect, namespace: arxivstream}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: prefect}}
+  template:
+    metadata: {labels: {app: prefect}}
+    spec:
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: prefect
+          image: prefecthq/prefect:3-python3.12
+          args: [prefect, server, start, --host, 0.0.0.0]
+          ports: [{name: http, containerPort: 4200}]
+          envFrom: [{secretRef: {name: arxivstream-secrets}}]
+          readinessProbe: {httpGet: {path: /api/health, port: http}, initialDelaySeconds: 20}
+          livenessProbe: {httpGet: {path: /api/health, port: http}, initialDelaySeconds: 40}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {cpu: "1", memory: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: prefect, namespace: arxivstream}
+spec: {selector: {app: prefect}, ports: [{name: http, port: 4200, targetPort: http}]}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: prefect, namespace: arxivstream}
+spec: {minAvailable: 1, selector: {matchLabels: {app: prefect}}}

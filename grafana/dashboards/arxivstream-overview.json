@@ -1,0 +1,25 @@
+{
+  "title": "arxivstream overview",
+  "uid": "arxivstream-overview",
+  "schemaVersion": 41,
+  "refresh": "30s",
+  "time": {"from": "now-6h", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "title": "API targets",
+      "type": "stat",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [{"expr": "sum(up{job=\"arxivstream\"})", "refId": "A"}],
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 0}
+    },
+    {
+      "id": 2,
+      "title": "API logs",
+      "type": "logs",
+      "datasource": {"type": "loki", "uid": "loki"},
+      "targets": [{"expr": "{container=~\".*api.*\"}", "refId": "A"}],
+      "gridPos": {"h": 12, "w": 16, "x": 8, "y": 0}
+    }
+  ]
+}

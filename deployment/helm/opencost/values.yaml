@@ -1,0 +1,19 @@
+opencost:
+  exporter:
+    defaultClusterId: arxivstream-prod
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {cpu: 500m, memory: 1Gi}
+  prometheus:
+    internal:
+      enabled: false
+    external:
+      enabled: true
+      url: http://prometheus-server.monitoring.svc.cluster.local
+      secret_name: ""
+      username_key: username
+      password_key: password
+  ui:
+    enabled: true
+service:
+  type: ClusterIP

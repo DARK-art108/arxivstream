@@ -1,0 +1,256 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: arxivstream}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: arxivstream
+  namespace: arxivstream
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: arxivstream, namespace: arxivstream}
+data:
+  ARXIVSTREAM_OPENSEARCH__URL: http://opensearch:9200
+  ARXIVSTREAM_QDRANT__URL: http://qdrant:6333
+  ARXIVSTREAM_REDIS__URL: redis://redis:6379/0
+  PREFECT_API_URL: http://prefect:4200/api
+---
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata: {name: arxivstream-secrets, namespace: arxivstream}
+spec:
+  refreshInterval: 1h
+  secretStoreRef: {name: aws-secrets-manager, kind: ClusterSecretStore}
+  target: {name: arxivstream-secrets, creationPolicy: Owner}
+  data:
+    - secretKey: ARXIVSTREAM_DATABASE__URL
+      remoteRef: {key: /arxivstream/production, property: database_url}
+    - secretKey: ARXIVSTREAM_OPENAI_API_KEY
+      remoteRef: {key: /arxivstream/production, property: openai_api_key}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api, namespace: arxivstream}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      serviceAccountName: arxivstream
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: {matchLabels: {app: api}}
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: api
+          image: ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/arxivstream:IMAGE_TAG
+          ports: [{name: http, containerPort: 8000}]
+          envFrom: [{configMapRef: {name: arxivstream}}, {secretRef: {name: arxivstream-secrets}}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {cpu: "1", memory: 1Gi}}
+          startupProbe: {httpGet: {path: /api/v1/health, port: http}, failureThreshold: 30, periodSeconds: 5}
+          readinessProbe: {httpGet: {path: /api/v1/health, port: http}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /api/v1/health, port: http}, periodSeconds: 20}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 1Gi}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: arxivstream, labels: {app: api}}
+spec: {selector: {app: api}, ports: [{name: http, port: 80, targetPort: http}]}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: api, namespace: arxivstream}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: api}
+  minReplicas: 3
+  maxReplicas: 20
+  behavior: {scaleDown: {stabilizationWindowSeconds: 300}}
+  metrics:
+    - type: Resource
+      resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: api, namespace: arxivstream}
+spec: {minAvailable: 2, selector: {matchLabels: {app: api}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: prefect-worker, namespace: arxivstream}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: prefect-worker}}
+  template:
+    metadata: {labels: {app: prefect-worker}}
+    spec:
+      serviceAccountName: arxivstream
+      nodeSelector: {workload: compute}
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: worker
+          image: ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/arxivstream:IMAGE_TAG
+          command: [prefect, worker, start, --pool, default]
+          envFrom: [{configMapRef: {name: arxivstream}}, {secretRef: {name: arxivstream-secrets}}]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {cpu: "2", memory: 4Gi}}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: prefect-worker, namespace: arxivstream}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: prefect-worker}
+  minReplicas: 2
+  maxReplicas: 20
+  metrics: [{type: Resource, resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: airflow-dags, namespace: arxivstream}
+spec: {accessModes: [ReadWriteOnce], storageClassName: gp3, resources: {requests: {storage: 10Gi}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: airflow, namespace: arxivstream}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: airflow}}
+  template:
+    metadata: {labels: {app: airflow}}
+    spec:
+      nodeSelector: {workload: system}
+      securityContext: {runAsUser: 50000, runAsNonRoot: true, fsGroup: 0}
+      containers:
+        - name: airflow
+          image: apache/airflow:2.10.5-python3.12
+          args: [standalone]
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /health, port: http}, initialDelaySeconds: 30}
+          livenessProbe: {httpGet: {path: /health, port: http}, initialDelaySeconds: 60}
+          resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {cpu: "2", memory: 4Gi}}
+          volumeMounts: [{name: dags, mountPath: /opt/airflow/dags}]
+      volumes: [{name: dags, persistentVolumeClaim: {claimName: airflow-dags}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: airflow, namespace: arxivstream}
+spec: {selector: {app: airflow}, ports: [{name: http, port: 8080, targetPort: http}]}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: opensearch, namespace: arxivstream}
+spec:
+  serviceName: opensearch
+  replicas: 3
+  selector: {matchLabels: {app: opensearch}}
+  template:
+    metadata: {labels: {app: opensearch}}
+    spec:
+      nodeSelector: {workload: stateful}
+      tolerations: [{key: workload, operator: Equal, value: stateful, effect: NoSchedule}]
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: {matchLabels: {app: opensearch}}
+      securityContext: {fsGroup: 1000, runAsUser: 1000, runAsNonRoot: true}
+      containers:
+        - name: opensearch
+          image: opensearchproject/opensearch:2.19.5
+          ports: [{name: http, containerPort: 9200}, {name: transport, containerPort: 9300}]
+          env:
+            - {name: cluster.name, value: arxivstream}
+            - {name: discovery.seed_hosts, value: "opensearch-0.opensearch,opensearch-1.opensearch,opensearch-2.opensearch"}
+            - {name: cluster.initial_cluster_manager_nodes, value: "opensearch-0,opensearch-1,opensearch-2"}
+            - {name: DISABLE_SECURITY_PLUGIN, value: "true"}
+            - {name: OPENSEARCH_JAVA_OPTS, value: "-Xms2g -Xmx2g"}
+          readinessProbe: {httpGet: {path: /_cluster/health, port: http}, initialDelaySeconds: 30}
+          livenessProbe: {tcpSocket: {port: transport}, initialDelaySeconds: 60}
+          resources: {requests: {cpu: "1", memory: 4Gi}, limits: {cpu: "2", memory: 4Gi}}
+          volumeMounts: [{name: data, mountPath: /usr/share/opensearch/data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], storageClassName: gp3, resources: {requests: {storage: 200Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: opensearch, namespace: arxivstream}
+spec:
+  clusterIP: None
+  selector: {app: opensearch}
+  ports: [{name: http, port: 9200}, {name: transport, port: 9300}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: opensearch, namespace: arxivstream}
+spec: {minAvailable: 2, selector: {matchLabels: {app: opensearch}}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: qdrant, namespace: arxivstream}
+spec:
+  serviceName: qdrant
+  replicas: 3
+  selector: {matchLabels: {app: qdrant}}
+  template:
+    metadata: {labels: {app: qdrant}}
+    spec:
+      nodeSelector: {workload: stateful}
+      tolerations: [{key: workload, operator: Equal, value: stateful, effect: NoSchedule}]
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector: {matchLabels: {app: qdrant}}
+      securityContext: {runAsUser: 1000, runAsNonRoot: true, fsGroup: 1000}
+      containers:
+        - name: qdrant
+          image: qdrant/qdrant:v1.15.1
+          ports: [{name: http, containerPort: 6333}, {name: grpc, containerPort: 6334}]
+          readinessProbe: {httpGet: {path: /readyz, port: http}}
+          livenessProbe: {httpGet: {path: /healthz, port: http}}
+          resources: {requests: {cpu: 500m, memory: 2Gi}, limits: {cpu: "2", memory: 4Gi}}
+          volumeMounts: [{name: data, mountPath: /qdrant/storage}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], storageClassName: gp3, resources: {requests: {storage: 100Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: qdrant, namespace: arxivstream}
+spec:
+  clusterIP: None
+  selector: {app: qdrant}
+  ports: [{name: http, port: 6333}, {name: grpc, port: 6334}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dashboards, namespace: arxivstream}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: dashboards}}
+  template:
+    metadata: {labels: {app: dashboards}}
+    spec:
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: dashboards
+          image: opensearchproject/opensearch-dashboards:2.19.0
+          ports: [{name: http, containerPort: 5601}]
+          env:
+            - {name: OPENSEARCH_HOSTS, value: '["http://opensearch:9200"]'}
+            - {name: DISABLE_SECURITY_DASHBOARDS_PLUGIN, value: "true"}
+          readinessProbe: {httpGet: {path: /api/status, port: http}, initialDelaySeconds: 30}
+          livenessProbe: {tcpSocket: {port: http}, initialDelaySeconds: 60}
+          resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {cpu: "1", memory: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: dashboards, namespace: arxivstream}
+spec: {selector: {app: dashboards}, ports: [{name: http, port: 5601, targetPort: http}]}

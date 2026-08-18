@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: arxivstream
+    folder: arxivstream
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

@@ -1,0 +1,41 @@
+alloy:
+  configMap:
+    content: |
+      logging { level = "info" }
+      prometheus.operator.servicemonitors "default" {
+        forward_to = [prometheus.remote_write.default.receiver]
+      }
+      prometheus.remote_write "default" {
+        endpoint {
+          url = env("PROMETHEUS_REMOTE_WRITE_URL")
+          basic_auth {
+            username = env("GRAFANA_CLOUD_USER")
+            password = env("GRAFANA_CLOUD_TOKEN")
+          }
+        }
+      }
+      loki.source.kubernetes "pods" {
+        targets    = discovery.kubernetes.pods.targets
+        forward_to = [loki.write.default.receiver]
+      }
+      discovery.kubernetes "pods" { role = "pod" }
+      loki.write "default" {
+        endpoint {
+          url = env("LOKI_WRITE_URL")
+          basic_auth {
+            username = env("GRAFANA_CLOUD_USER")
+            password = env("GRAFANA_CLOUD_TOKEN")
+          }
+        }
+      }
+  extraEnv:
+    - {name: PROMETHEUS_REMOTE_WRITE_URL, valueFrom: {secretKeyRef: {name: grafana-cloud, key: prometheus-url}}}
+    - {name: LOKI_WRITE_URL, valueFrom: {secretKeyRef: {name: grafana-cloud, key: loki-url}}}
+    - {name: GRAFANA_CLOUD_USER, valueFrom: {secretKeyRef: {name: grafana-cloud, key: username}}}
+    - {name: GRAFANA_CLOUD_TOKEN, valueFrom: {secretKeyRef: {name: grafana-cloud, key: token}}}
+controller:
+  type: daemonset
+  tolerations: [{operator: Exists}]
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {cpu: 500m, memory: 512Mi}

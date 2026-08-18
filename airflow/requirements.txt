@@ -1,0 +1,4 @@
+# Install in the dedicated Airflow image with the matching official constraints file.
+# Airflow 2.10 requires SQLAlchemy 1.4 and cannot share arxivstream's SQLAlchemy 2 environment.
+apache-airflow==2.10.5
+httpx>=0.27,<0.28
